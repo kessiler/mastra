@@ -35,7 +35,8 @@ describe('LibSQLStore with a bare :memory: url', () => {
     });
     await workflows.persistWorkflowSnapshot({ workflowName: 'wf', runId: 'run-1', snapshot: snapshot('run-1') });
 
-    // updateWorkflowResults opens client.transaction('write')
+    // Claiming ownership still opens an interactive transaction (#33146).
+    await workflows.claimRunOwnership({ runId: 'run-1', ownerId: 'a', leaseMs: 30_000 });
     await workflows.updateWorkflowResults({
       workflowName: 'wf',
       runId: 'run-1',
@@ -69,6 +70,9 @@ describe('LibSQLStore with a bare :memory: url', () => {
           result: { status: 'success', output: { i } } as any,
           requestContext: {},
         }),
+      ),
+      ...Array.from({ length: 5 }, (_, i) =>
+        workflows.claimRunOwnership({ runId: `claim-${i}`, ownerId: 'a', leaseMs: 30_000 }),
       ),
       ...Array.from({ length: 5 }, () => memory.listThreads({})),
     ]);
