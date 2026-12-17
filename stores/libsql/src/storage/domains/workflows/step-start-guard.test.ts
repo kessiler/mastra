@@ -11,8 +11,7 @@ import { LibSQLStore } from '../../index';
 
 // COR-1596: independent workers must not replace a committed occurrence with a stale delivery.
 // Two stores on one database file, as workers share one database: each holds its own
-// connection, so the guards are checked under the database's write lock, not this
-// process's write queue.
+// connection, so the database must enforce the guards across independent write queues.
 describe('LibSQL workflow occurrence guards', () => {
   const dir = mkdtempSync(join(tmpdir(), 'mastra-step-guard-'));
   const url = `file:${join(dir, 'runs.db')}`;

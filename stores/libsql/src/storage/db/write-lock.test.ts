@@ -92,17 +92,18 @@ describe('LibSQL concurrent writes across domains (regression)', () => {
   // connection: the insert used to leak into the open transaction and vanish.
   it('keeps an experiment insert that races interactive workflow transactions', async () => {
     store = new LibSQLStore({ id: 'write-lock-regression', url: `file:${path.join(tmpDir, 'race.db')}` });
-    const workflows = store.stores.workflows;
+    const workflows = store.stores.workflows!;
     const experiments = store.stores.experiments;
     await workflows.init();
     await experiments.init();
 
     const workflowName = 'race-workflow';
     const runId = 'race-run';
-    await workflows.persistWorkflowSnapshot({
+    await workflows.appendWorkflowRunEntries({
       workflowName,
       runId,
-      snapshot: {
+      steps: {},
+      header: {
         context: {},
         activePaths: [],
         timestamp: Date.now(),
@@ -117,7 +118,7 @@ describe('LibSQL concurrent writes across domains (regression)', () => {
     // Fire many interactive workflow-state transactions concurrently with the
     // experiment insert — the exact interleaving that previously dropped the row.
     const churn = Array.from({ length: 12 }, (_, i) =>
-      workflows.updateWorkflowState({
+      workflows.updateWorkflowRunHeader({
         workflowName,
         runId,
         opts: { status: 'running', activePaths: [i] },
@@ -247,10 +248,11 @@ describe('LibSQL observational-memory write-lock regression', () => {
     // Set up a workflow snapshot to churn against
     const workflowName = 'om-race-workflow';
     const runId = 'om-race-run';
-    await workflows.persistWorkflowSnapshot({
+    await workflows.appendWorkflowRunEntries({
       workflowName,
       runId,
-      snapshot: {
+      steps: {},
+      header: {
         context: {},
         activePaths: [],
         timestamp: Date.now(),
@@ -268,7 +270,7 @@ describe('LibSQL observational-memory write-lock regression', () => {
     // Fire workflow-state transactions concurrently with OM buffer appends —
     // the exact interleaving that previously dropped buffered chunks.
     const workflowChurn = Array.from({ length: 12 }, (_, i) =>
-      workflows.updateWorkflowState({
+      workflows.updateWorkflowRunHeader({
         workflowName,
         runId,
         opts: { status: 'running', activePaths: [i] },
