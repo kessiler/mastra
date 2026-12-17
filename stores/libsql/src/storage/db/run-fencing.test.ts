@@ -9,6 +9,7 @@ import type { MemoryStorage, RunFence, RunFenceScope, WorkflowsStorage } from '@
 import { isRunFenceConflictError, setRunFenceContext } from '@mastra/core/storage';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { resetConnectionsAfterBusy } from '../../shared/reset-after-busy-client';
+import { WorkflowsLibSQL } from '../domains/workflows';
 import { LibSQLStore } from '../index';
 import type { SqliteClient, SqliteResultSet, SqliteTransaction } from './client';
 import { isLockError } from './utils';
@@ -26,7 +27,13 @@ function instrumentedClient(url: string, busyTimeoutMs: number) {
   // Run a peer operation after the database has answered the read, before the writer sees it.
   // Cover both a standalone SELECT and a SELECT inside an interactive transaction (#33146).
   let afterRead: (() => Promise<unknown>) | undefined;
+  let afterFence: (() => Promise<unknown>) | undefined;
   const onResult = async (result: SqliteResultSet) => {
+    if (afterFence && result.columns.includes('generation') && result.columns.includes('ownerId')) {
+      const run = afterFence;
+      afterFence = undefined;
+      await run();
+    }
     if (afterRead && result.rows.length && (result.columns.includes('snapshot') || result.columns.includes('header'))) {
       const run = afterRead;
       afterRead = undefined;
@@ -86,6 +93,9 @@ function instrumentedClient(url: string, busyTimeoutMs: number) {
   return {
     client,
     lockedOut: () => lockedOut,
+    afterNextFenceRead(operation: () => Promise<unknown>) {
+      afterFence = operation;
+    },
     afterNextRunRead(operation: () => Promise<unknown>) {
       afterRead = operation;
     },
@@ -243,6 +253,37 @@ describe('LibSQL concurrent writes and run fencing', () => {
     expect(await bWorkflows.loadWorkflowSnapshot(run)).toMatchObject({ context, requestContext: { 0: true, 1: true } });
   });
 
+  // #33146: independent clients that immediately retry can collide on every round.
+  it('keeps every foreach output when twelve workers finish together', async () => {
+    const run = await startRun(1);
+    const url = `file:${path.join(tmpDir, 'run-fencing.db')}`;
+    const clients = Array.from({ length: 12 }, () => createClient({ url }));
+    const outputs = clients.map((_, i) => `result-${i}`);
+    try {
+      const writes = await Promise.allSettled(
+        clients.map((client, i) =>
+          new WorkflowsLibSQL({ client }).updateWorkflowResults({
+            ...run,
+            stepId: 'each',
+            requestContext: {},
+            result: {
+              status: 'success',
+              payload: {},
+              startedAt: 1,
+              endedAt: 2,
+              output: outputs.map((value, j) => (i === j ? value : null)),
+            },
+          }),
+        ),
+      );
+      expect(writes.filter(write => write.status === 'rejected')).toEqual([]);
+      const stored = await storeB.stores.workflows!.loadWorkflowSnapshot(run);
+      expect(stored?.context.each).toMatchObject({ status: 'success', output: outputs });
+    } finally {
+      clients.forEach(client => client.close());
+    }
+  });
+
   it.each([1, 2] as const)('respects a cancellation that wins the race in v%i', async storageVersion => {
     const run = { ...(await startRun(storageVersion)), storageVersion };
     const workflows = storeA.stores.workflows!;
@@ -302,6 +343,46 @@ describe('LibSQL concurrent writes and run fencing', () => {
       context: { step: { metadata: { startedBy: 'b' } } },
       requestContext: { eventId: 'b' },
     });
+  });
+
+  // #33146: the new owner changes the run after A checked its claim but before A reads the run.
+  it.each([1, 2] as const)('reports the lost fence before a status mismatch in v%i', async storageVersion => {
+    const run = { ...(await startRun(storageVersion)), storageVersion };
+    const claim = { runId: run.runId, ownerId: 'a', leaseMs: LEASE_MS };
+    const workflows = storeA.stores.workflows!;
+    const { record } = await workflows.claimRunOwnership(claim);
+    a.afterNextFenceRead(async () => {
+      const peer = storeB.stores.workflows!;
+      const takeover = await peer.claimRunOwnership({ ...claim, ownerId: 'b', force: true });
+      await peer.updateWorkflowState({ ...run, fence: takeover.record!, opts: { status: 'canceled' } });
+    });
+    await expectFenceConflict(
+      workflows.updateWorkflowState({ ...run, fence: record!, opts: { expectedStatus: 'running', status: 'success' } }),
+    );
+    expect((await workflows.loadWorkflowSnapshot(run))?.status).toBe('canceled');
+  });
+
+  it('reports the lost fence before a step conflict with the new owner', async () => {
+    const run = await startRun(1);
+    const claim = { runId: run.runId, ownerId: 'a', leaseMs: LEASE_MS };
+    const workflows = storeA.stores.workflows!;
+    const { record } = await workflows.claimRunOwnership(claim);
+    const start = (store: WorkflowsStorage, fence: RunFence, eventId: string) =>
+      store.updateWorkflowResults({
+        ...run,
+        fence,
+        stepId: 'step',
+        startGuard: { eventId },
+        requestContext: {},
+        result: { status: 'running', payload: {}, startedAt: 1, metadata: { startedBy: eventId } },
+      });
+    a.afterNextFenceRead(async () => {
+      const peer = storeB.stores.workflows!;
+      const takeover = await peer.claimRunOwnership({ ...claim, ownerId: 'b', force: true });
+      await start(peer, takeover.record!, 'b');
+    });
+    await expectFenceConflict(start(workflows, record!, 'a'));
+    expect((await workflows.loadWorkflowSnapshot(run))?.context.step?.metadata?.startedBy).toBe('b');
   });
 
   it('rejects a step result if a peer took ownership during the merge', async () => {

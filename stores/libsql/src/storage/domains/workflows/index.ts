@@ -91,7 +91,7 @@ const RUN_OWNER_COLUMNS = `generation, ownerId, leaseExpiresAt, updatedAt, ${DB_
 const RUN_OWNERSHIP_BATCH_SIZE = 500;
 
 /** Bound retries when other clients keep advancing the same run. */
-const MAX_WORKFLOW_CAS_ATTEMPTS = 10;
+const MAX_WORKFLOW_CAS_ATTEMPTS = 20;
 
 /** A storage v2 entry as written: one element of the JSON array the write statements unpack. */
 interface EntryInput {
@@ -2107,38 +2107,47 @@ export class WorkflowsLibSQL extends WorkflowsStorage {
   }
 
   /**
-   * Keep writes ordered on this client, but take the database write lock only for the UPDATE.
-   * As in MemoryLibSQL's optimistic writes, a competing writer makes the conditional UPDATE
-   * affect no rows. Re-read and re-run the guards and merge, including on a SQLite lock retry.
+   * Serialize each attempt on this client, but take the database write lock only for the UPDATE.
+   * A competing writer makes the conditional UPDATE affect no rows. Re-read and re-run the guards
+   * and merge, including on a SQLite lock retry.
    */
   async #updateWorkflow<T>(
     operation: string,
     check: RunFenceCheck | undefined,
     prepare: () => Promise<{ write: SqliteStatement; value: T } | undefined>,
   ): Promise<T | undefined> {
-    return this.executeWithRetry(
-      () =>
-        withClientWriteLock(this.#client, async () => {
-          for (let attempt = 0; attempt < MAX_WORKFLOW_CAS_ATTEMPTS; attempt++) {
-            // A local replica can otherwise report a missing run or a stale guard before the write.
-            if (this.#embeddedReplica) await this.#client.sync?.();
-            if (check) await assertRunFence(this.#client, check);
-            const update = await prepare();
-            if (!update) return undefined;
-            // A takeover during the merge must reject the write even if the snapshot did not change.
-            const result = await this.#client.execute(check ? gateOnRunFence(update.write, check) : update.write);
-            if (result.rowsAffected) return update.value;
-          }
+    return this.executeWithRetry(async () => {
+      for (let attempt = 0; attempt < MAX_WORKFLOW_CAS_ATTEMPTS; attempt++) {
+        if (attempt > 0) {
+          // Stagger competing foreach workers without making unrelated writes wait behind the timer.
+          const windowMs = Math.min(4 * 2 ** (attempt - 1), 250);
+          await new Promise(resolve => setTimeout(resolve, 1 + Math.floor(Math.random() * windowMs)));
+        }
+        const result = await withClientWriteLock(this.#client, async () => {
+          // A local replica can otherwise report a missing run or a stale guard before the write.
+          if (this.#embeddedReplica) await this.#client.sync?.();
           if (check) await assertRunFence(this.#client, check);
-          throw new MastraError({
-            id: createStorageErrorId('LIBSQL', operation, 'CONFLICT'),
-            text: `Workflow update kept conflicting with concurrent writers (${MAX_WORKFLOW_CAS_ATTEMPTS} attempts)`,
-            domain: ErrorDomain.STORAGE,
-            category: ErrorCategory.THIRD_PARTY,
-          });
-        }),
-      operation,
-    );
+          let update: Awaited<ReturnType<typeof prepare>>;
+          try {
+            update = await prepare();
+          } finally {
+            // A refusal or step conflict skips the gated UPDATE. A takeover still takes precedence.
+            if (check && !update) await assertRunFence(this.#client, check);
+          }
+          if (!update) return { value: undefined };
+          const written = await this.#client.execute(check ? gateOnRunFence(update.write, check) : update.write);
+          return written.rowsAffected ? update : undefined;
+        });
+        if (result) return result.value;
+      }
+      if (check) await assertRunFence(this.#client, check);
+      throw new MastraError({
+        id: createStorageErrorId('LIBSQL', operation, 'CONFLICT'),
+        text: `Workflow update kept conflicting with concurrent writers (${MAX_WORKFLOW_CAS_ATTEMPTS} attempts)`,
+        domain: ErrorDomain.STORAGE,
+        category: ErrorCategory.THIRD_PARTY,
+      });
+    }, operation);
   }
 
   async #snapshotForUpdate(workflowName: string, runId: string): Promise<string | undefined> {
@@ -2243,15 +2252,19 @@ export class WorkflowsLibSQL extends WorkflowsStorage {
       if (storageVersion !== 1) {
         // Read header and entries together. Guard both: a header-only edit need not advance
         // lastSeq, and a header-less append can change the returned state without touching header.
+        // Keep the row on a status mismatch so we never fall back to v1, but skip the journal.
+        const statuses = expectedStatus === undefined ? null : JSON.stringify([expectedStatus].flat());
         const run = await this.#client.execute({
-          sql: `SELECT json(r.header) AS header, r.lastSeq, r.runToken, ${entriesSql('r')} AS entries
+          sql: `SELECT json(r.header) AS header, r.lastSeq, r.runToken,
+              CASE WHEN ? IS NULL OR r.status IN (SELECT value FROM json_each(?))
+                THEN ${entriesSql('r')} END AS entries
             FROM ${TABLE_WORKFLOW_RUNS} r WHERE r.workflow_name = ? AND r.run_id = ?`,
-          args: [workflowName, runId],
+          args: [statuses, statuses, workflowName, runId],
         });
         const row = run.rows[0];
         if (row) {
+          if (row.entries === null) return undefined;
           const current: WorkflowRunHeader = JSON.parse(row.header as string);
-          if (!matchesExpectedWorkflowStatus(current.status, expectedStatus)) return undefined;
           const header = { ...current, ...patch };
           const links: StateRef[] = [];
           const entries = toEntries(entryRows(row.entries as string));
